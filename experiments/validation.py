@@ -147,7 +147,8 @@ def worker(request):
     rows=[]
     with tempfile.TemporaryDirectory(prefix='cbwce-validation-',dir=os.environ.get('TMPDIR')) as work:
         env=make_environment(request['network'],request['controller'],work,request['seed'],
-                             config_path=request.get('config'),audit=request.get('audit',False))
+                             config_path=request.get('config'),audit=request.get('audit',False),
+                             demand_veh_h=request.get('demand_veh_h'))
         env.collect_trips = bool(request.get('tripinfo', False))
         ctrl=wce=None
         try:
@@ -188,7 +189,7 @@ def worker(request):
                         vehicles,h=traffic(env,scene,namespace,index);env.inject(vehicles);hashes.append(h)
                     block_scores=[];block_total=0.;block_start=0
                     rewards=RewardMean()
-                    track_reward=request.get('stage') in ('parent','continue','wce')
+                    track_reward=(request.get('stage') in ('parent','continue','wce') or request.get('detailed_rewards',False))
                     for step in range(horizon//5):
                         if is_wce and step%(block_seconds//5)==0:
                             weights,_,_=wce.act(env.wce_observation())

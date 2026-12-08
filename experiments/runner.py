@@ -130,23 +130,51 @@ def run(args):
             if not (run/'result.json').exists():atomic_json(run/'result.json',dict(status='failed',error=repr(exc)))
             raise
 
-def _run(args,run,p,manifest,mhash):
+def _run(args,run,p,manifest,mhash,parallel=None):
     from agents.controller import Controller
     from agents.wce import WCE
     from envs.experiment_env import make_environment
     from experiments.demand import mixture,materialize
+    # Historical screening checkpoints can resume at their cumulative episode.
+    # A baseline extension forks a full final in read-only mode; its counters are stage-local.
+    spec = parallel or {}
+    horizon = spec.get('target_episodes', p['max_episodes'][args.stage])
+    continuous = horizon is None
+    offset = spec.get('episode_offset', 0)
     parents={}
     for name,path in [('controller',args.parent),('wce',args.wce)]:
-        if path:parents[name]=pin_external(path)
+        if path:
+            parents[name] = (dict(hash=inspect_checkpoint(path)['hash'],name=Path(path).name)
+                             if parallel else pin_external(path))
     from experiments.runtime import identity as runtime_identity
     identity=dict(runtime=runtime_identity(),protocol=p,network=args.network,controller=args.controller,seed=args.seed,stage=args.stage,
                   method=args.method,pilot=args.pilot,validation_hash=mhash,parents=parents,
                   source=fingerprint(),config_hash=file_hash(args.config) if args.config else None)
-    if args.resume:
-        if json.loads((run/'manifest.json').read_text())!=identity:raise ValueError('Resume identity mismatch')
-        if (run/'result.json').exists() and json.loads((run/'result.json').read_text())['status'] not in ('interrupted','failed'):
-            raise ValueError('Run is already terminal')
-    else:atomic_json(run/'manifest.json',identity)
+    if parallel:
+        identity['parallel'] = {k:v for k,v in spec.items() if k != 'target_episodes'}
+    manifest_path = run/'manifest.json'
+    if args.resume or manifest_path.exists():
+        if json.loads(manifest_path.read_text()) != identity:
+            raise ValueError('Resume identity mismatch')
+        if (run/'result.json').exists():
+            previous = json.loads((run/'result.json').read_text())
+            extending = (spec.get('kind') == 'screen' and
+                         previous.get('completed_episodes', 0) < horizon)
+            reached_horizon = previous['status'] == 'max_budget_reached' and previous['completed_episodes'] == horizon
+            finished = continuous and previous['status'] == 'finished_by_operator'
+            if parallel and (reached_horizon or finished):
+                # The worker may have finished before its supervisor published the receipt.
+                refs = json.loads((run/'references.json').read_text())['roles']
+                if not refs.get('final') or refs['final'] != previous['final_checkpoint']:
+                    raise ValueError('Terminal result has no matching checkpoint')
+                inspect_checkpoint(run/'checkpoints'/refs['final'])
+                if finished:
+                    inspect_checkpoint(run/'checkpoints'/refs['final_inference'])
+                return previous
+            if previous['status'] not in ('interrupted','failed') and not extending:
+                raise ValueError('Run is already terminal')
+    else:
+        atomic_json(manifest_path,identity)
     store=Checkpoints(run);streams=Streams(args.seed);selection=Selection(args.stage,p)
     episode=0;initial_steps=0;stage_steps=0;best_full=None;max_episode_seconds=0.;max_checkpoint_seconds=0.;total_seconds=0.
     attempt=os.urandom(8).hex()
@@ -157,12 +185,21 @@ def _run(args,run,p,manifest,mhash):
     with tempfile.TemporaryDirectory(prefix='cbwce-train-',dir=os.environ.get('TMPDIR')) as runtime:
         env=None
         try:
-            env=make_environment(args.network,args.controller,runtime,args.seed,config_path=args.config,audit=args.audit)
+            env=make_environment(args.network,args.controller,runtime,args.seed,config_path=args.config,audit=args.audit,demand_veh_h=spec.get('demand_veh_h'))
             obs=env.reset_episode(1,horizon=p['training_seconds'])
             ctrl=Controller(env,args.controller,args.seed,training=args.stage!='wce')
             if args.stage=='wce':
                 parent_state=load_checkpoint(args.parent,{'controller':ctrl},inference=True)
                 ctrl.learning_steps=parent_state['initial_steps']+parent_state['stage_steps']
+            elif args.parent and parallel and (offset or continuous) and not args.resume:
+                parent_state=load_checkpoint(args.parent,{'controller':ctrl})
+                if parent_state['episode'] != spec['baseline_history']['stages'][-1]['episodes']:
+                    raise ValueError('Baseline continuation final does not match its completed stage')
+                streams.restore(parent_state['streams'])
+                if continuous:
+                    # Preserve the learning rate, optimizer and target-sync clocks.
+                    # Only the exploration schedule restarts at the formal boundary.
+                    ctrl.exploration_start = ctrl.scheduler_steps
             elif args.stage=='continue' and not args.resume:
                 initialize_continuation(ctrl,args.parent)
             initial_steps=ctrl.learning_steps
@@ -185,11 +222,25 @@ def _run(args,run,p,manifest,mhash):
                     wce.restore_state(state['frozen_wce'])
                 streams.restore(state['streams']);selection=Selection(args.stage,p,state['selection'])
                 episode=state['episode'];stage_steps=state['stage_steps'];initial_steps=state['initial_steps']
+                if parallel and not continuous and episode > horizon:
+                    raise ValueError('Recovery point is past the configured training horizon')
                 best_full=state['best_full'];max_episode_seconds=state['max_episode_seconds'];total_seconds=state['total_seconds']
                 max_checkpoint_seconds=state.get('max_checkpoint_seconds',0.)
                 store.update('best',best_full)
                 store.update('best_inference',selection.best['checkpoint'] if selection.best else None)
                 status=selection.terminal() or 'interrupted'
+                if parallel and episode == horizon and selection.history and selection.history[-1]['episode'] == episode:
+                    # A durable final validation can precede the terminal role and result.
+                    # Complete those publications without training or validating this episode twice.
+                    status = 'max_budget_reached'
+                if parallel and (continuous or episode < horizon):
+                    status = 'interrupted'
+                    if spec.get('kind') == 'screen':
+                        store.clear_terminal_roles()
+                        # A previous short-horizon result must not release downstream work.
+                        atomic_json(run/'result.json',dict(status='running',attempt=attempt,
+                            completed_episodes=episode, target_episodes=horizon,final_checkpoint=None,
+                            validation=[dict(episode=r['episode'],score=r['score']) for r in selection.history]))
             append_record(run/'attempts.jsonl',dict(attempt=attempt,resume_episode=episode,started_unix=time.time()))
             diag=Diagnostics()
             def state():
@@ -211,17 +262,32 @@ def _run(args,run,p,manifest,mhash):
                          checkpoint=str(store.path/name),parent=str(Path(args.parent).resolve()) if args.parent else None,
                          config=str(Path(args.config).resolve()) if args.config else None,manifest=manifest,
                          manifest_hash=mhash,repeats=repeats,start=start)
+                if parallel:
+                    req['demand_veh_h'] = spec['demand_veh_h']
                 if args.pilot and args.pilot_block_seconds:
                     req['pilot_horizon']=p['training_seconds']
                     req['pilot_block_seconds']=p['demand_seconds']
                 return evaluate(req)
             live_blocks=[];live_episode=None
+            def learner_counters():
+                if not parallel:
+                    return {}
+                stats = dict(minibatch_updates=int(ctrl.minibatch_updates),
+                             backward_calls=int(ctrl.backward_calls),learning_rate=float(ctrl.lr))
+                if args.controller == 'dql':
+                    stats.update(target_sync_count=ctrl.learning_steps//ctrl.config.getint('target_interval'),
+                                 replay_size=ctrl.replay.size,epsilon=float(ctrl.epsilon),epsilon_steps=ctrl.epsilon_steps)
+                return stats
             def progress(phase):
                 atomic_json(run/'progress.json', dict(episode=episode, phase=phase,
                     best_episode=selection.best['episode'] if selection.best else None,
                     best_score=selection.best['score'] if selection.best else None,
                     validation_episode=selection.history[-1]['episode'] if selection.history else None,
-                    updated=time.time(),live_episode=live_episode,block_queues=live_blocks))
+                    updated=time.time(),live_episode=live_episode,block_queues=live_blocks,
+                    validation=[dict(episode=r['episode'],score=r['score']) for r in selection.history]
+                               if spec.get('kind') == 'screen' else None,
+                    cumulative_episode=offset+episode, learning_steps=ctrl.learning_steps,
+                    stage_steps=stage_steps, **(learner_counters() if continuous else {})))
             def validate():
                 nonlocal best_full
                 progress('validation')
@@ -229,7 +295,7 @@ def _run(args,run,p,manifest,mhash):
                 repeats=p['wce_validation_repeats'] if args.stage=='wce' else p['validation_repeats']
                 result=request(snapshot,repeats)
                 improved=selection.add(episode,result['score'],snapshot)
-                append_record(run/'validation.jsonl.gz',dict(attempt=attempt,episode=episode,kind='routine',stopping_diagnostics=selection.diagnostics(),**result))
+                append_record(run/'validation.jsonl.gz',dict(attempt=attempt,episode=episode,cumulative_episode=offset+episode,learning_steps=ctrl.learning_steps,wall_time=time.time(),kind='routine',stopping_diagnostics=selection.diagnostics(),learner=learner_counters(),**result))
                 store.update(window=True,name=snapshot)
                 if improved:
                     best_full=save('full','best');store.update('best',best_full)
@@ -237,19 +303,35 @@ def _run(args,run,p,manifest,mhash):
                 if selection.early_stop and selection.early_stop['trigger_episode']==episode:
                     store.update('early_best',best_full)
                     store.update('early_best_inference',selection.best['checkpoint'])
-                if episode==p['max_episodes'][args.stage]:
+                if episode==horizon:
                     store.update('final_inference',snapshot)
                 recovery=save('full','recovery');store.update(name=recovery,latest=True)
                 store.collect()
-                return selection.terminal()
+                if spec.get('kind') == 'screen':
+                    progress('validated')
+                return 'max_budget_reached' if episode==horizon else selection.terminal()
 
-            if not selection.history:status=validate() or 'interrupted'
-            while episode<p['max_episodes'][args.stage] and status=='interrupted':
+            if not selection.history and spec.get('kind') != 'screen':
+                status=validate() or 'interrupted'
+            elif parallel and not args.resume:
+                store.update(name=save('full','initial'),latest=True)
+            while (continuous or episode<horizon) and status=='interrupted':
+                if continuous and args.finish_file.is_file():
+                    # A finish between routine validations needs an inference role for
+                    # the exact final weights; an off-cadence point does not select best.
+                    if selection.history and selection.history[-1]['episode'] == episode:
+                        snapshot = selection.history[-1]['checkpoint']
+                    else:
+                        snapshot = save('inference','finished_inference')
+                    store.update('final_inference',snapshot)
+                    status = 'finished_by_operator'
+                    break
                 if args.pilot_stop_after is not None and episode>=args.pilot_stop_after:break
                 if stop['requested'] or pause_requested() or (args.segment_seconds and time.monotonic()-started+max(600.,2*max_episode_seconds+2*max_checkpoint_seconds)>=args.segment_seconds):break
                 live_episode=episode+1;live_blocks=[]
                 controller_reward=RewardMean()
                 demand_reward=RewardMean()
+                scheduled_total=0
                 progress('training')
                 episode_start=time.monotonic();obs=env.reset_episode(streams['sumo'].randint(1,2147483647),horizon=p['training_seconds']);ctrl.reset()
                 for block in range(11):
@@ -264,11 +346,15 @@ def _run(args,run,p,manifest,mhash):
                         vehicles=indexed_demand(rates,episode,block,args.seed,env)
                     else:vehicles=materialize(rates,block*p['demand_seconds'],p['demand_seconds'],streams['demand'],env.resolve_route,'b%d'%block)
                     env.inject(vehicles);before=env.metrics.total
+                    scheduled_total+=len(vehicles)
+                    block_controller_reward=RewardMean()
                     for _ in range(p['demand_seconds']//5):
                         if stop['force']:raise Interrupted('Second signal during an episode; rolling back to durable checkpoint')
                         decision=ctrl.act(obs,env,ctrl.training);nxt,rewards,done=env.step(decision[0])
                         learner,_=ctrl.observe(obs,decision,rewards,nxt,done,ctrl.training)
-                        if ctrl.training:controller_reward.add(rewards,learner)
+                        if ctrl.training:
+                            controller_reward.add(rewards,learner)
+                            if parallel:block_controller_reward.add(rewards,learner)
                         obs=nxt;stage_steps+=1
                         diag.add(ctrl.diagnostics)
                     block_reward=(env.metrics.total-before)/p['demand_seconds']
@@ -279,22 +365,27 @@ def _run(args,run,p,manifest,mhash):
                     live_blocks.append(dict(end_seconds=(block+1)*p['demand_seconds'],mean_queue=block_reward))
                     progress('training')
                     append_record(run/'blocks.jsonl.gz',dict(attempt=attempt,episode=episode+1,block=block,weights=weights.tolist(),
-                        traffic_hash=digest(vehicles),scheduled=len(vehicles),mean_queue=block_reward,diagnostics=diag.flush()))
+                        traffic_hash=digest(vehicles),scheduled=len(vehicles),mean_queue=block_reward,diagnostics=diag.flush(),
+                        wall_time=time.time(),learning_steps=ctrl.learning_steps,stage_steps=stage_steps,
+                        cumulative_episode=offset+episode+1,learner=learner_counters(),
+                        rewards={'controller':block_controller_reward.summary()} if block_controller_reward.count else {}))
                 ctrl.flush(obs,True);ctrl.assert_finite();episode+=1
                 elapsed=time.monotonic()-episode_start;max_episode_seconds=max(max_episode_seconds,elapsed)
                 summary=env.metrics.summary(p['training_seconds'])
                 summary['rewards']={name:metric.summary() for name,metric in
                                     [('controller',controller_reward),('wce',demand_reward)] if metric.count}
                 append_record(run/'episodes.jsonl.gz',dict(attempt=attempt,episode=episode,learning_steps=ctrl.learning_steps,stage_steps=stage_steps,
+                    wall_time=time.time(),cumulative_episode=offset+episode,scheduled=scheduled_total,learner=learner_counters(),
                     elapsed_seconds=elapsed,peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,**summary))
                 if args.audit:
                     audit=run/'audit';audit.mkdir(exist_ok=True);env.export_episode(audit/('episode_%06d'%episode))
-                if episode%p['validation_every']==0 or episode==p['max_episodes'][args.stage]:
+                if episode%p['validation_every']==0 or episode==horizon:
                     status=validate() or 'interrupted'
                 elif episode%p['checkpoint_every']==0:
                     recovery=save('full','recovery');store.update(name=recovery,latest=True);store.collect()
-                print('%s/%s %s episode=%d score=%s'%(args.network,args.controller,args.stage,episode,selection.best['score']),flush=True)
-            if not stop['force']:
+                score = selection.best['score'] if selection.best is not None else 'awaiting validation'
+                print('%s/%s %s episode=%d score=%s'%(args.network,args.controller,args.stage,episode,score),flush=True)
+            if not stop['force'] or status == 'finished_by_operator':
                 final=save('full','segment' if status=='interrupted' else 'final')
                 store.update('latest' if status=='interrupted' else 'final',final,latest=True)
                 store.collect()
@@ -323,4 +414,7 @@ def _run(args,run,p,manifest,mhash):
                     peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
                     output_bytes=sum(p.stat().st_size for p in run.rglob('*') if p.is_file()),
                     output_files=sum(1 for p in run.rglob('*') if p.is_file()),pilot=args.pilot)
+        if parallel:
+            result.update(cumulative_episodes=offset+episode,
+                          validation=[dict(episode=x['episode'],score=x['score']) for x in selection.history])
         atomic_json(run/'result.json',result);return result

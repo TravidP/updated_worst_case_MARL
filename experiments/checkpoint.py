@@ -86,6 +86,17 @@ class Checkpoints:
             atomic_json(self.index,data)
             return data
 
+    def clear_terminal_roles(self):
+        """Reopen screening without discarding the checkpoint referenced by latest."""
+        with (self.run/'.references.lock').open('a') as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            data = self.read()
+            roles = data['roles']
+            if 'final' in roles or 'final_inference' in roles:
+                roles.pop('final', None)
+                roles.pop('final_inference', None)
+                atomic_json(self.index, data)
+
     def pin(self,name):
         with (self.run/'.references.lock').open('a') as lock:
             fcntl.flock(lock,fcntl.LOCK_EX);data=self.read();inspect_checkpoint(self.path/name)

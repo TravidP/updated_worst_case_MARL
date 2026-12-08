@@ -79,6 +79,7 @@ class DQLController:
             raise ValueError('Standalone controllers require wave-only observations')
         self.family=family; self.training=training;self.config=env.config['MODEL_CONFIG'];c=self.config
         self.rng=Streams(seed);self.learning_steps=0;self.scheduler_steps=0
+        self.exploration_start = 0
         self.backward_calls=0;self.minibatch_updates=0;self.batch_histogram={};self.diagnostics=[]
         self.previous_done=True
         self.batch=c.getint('batch_size');self.gamma=c.getfloat('gamma')
@@ -96,12 +97,16 @@ class DQLController:
                 with tf.variable_scope('agent%d'%i):
                     obs=tf.placeholder(tf.float32,[None,self.sequence_length,int(width)],name='obs')
                     mask=tf.placeholder(tf.float32,[None,self.sequence_length],name='mask')
-                    def net(x, valid, scope):
-                        with tf.variable_scope(scope):
+                    def net(x, valid, scope, reuse=False):
+                        with tf.variable_scope(scope, reuse=reuse):
                             flat=tf.reshape(x,[-1,int(width)])
                             h=fc(flat, 'fcw', c.getint('num_fw'))
+                            architecture = c.get('q_architecture', 'fc_lstm')
+                            if architecture in ('fc_fc', 'fc_fc_lstm'):
+                                h = fc(h, 'fc2', c.getint('num_fw2', fallback=c.getint('num_fw')))
                             encoded=tf.reshape(h,[-1,self.sequence_length,int(h.shape[1])])
-                            h=window_lstm(encoded,valid,c.getint('num_lstm'),'lstm')
+                            h = (encoded[:, -1] if architecture == 'fc_fc' else
+                                 window_lstm(encoded,valid,c.getint('num_lstm'),'lstm'))
                             return tf.layers.dense(h,int(actions),name='q')
                     q=net(obs,mask,'online')
                     online=tf.get_collection(tf.GraphKeys.TRAINABLE_VARIABLES,scope='agent%d/online'%i)
@@ -116,12 +121,18 @@ class DQLController:
                         action=tf.placeholder(tf.int32,[None]);reward=tf.placeholder(tf.float32,[None])
                         terminal=tf.placeholder(tf.bool,[None]);lr=tf.placeholder(tf.float32,[])
                         selected=tf.reduce_sum(q*tf.one_hot(action,int(actions)),axis=1)
-                        y=tf.stop_gradient(reward+self.gamma*(1.-tf.cast(terminal,tf.float32))*tf.reduce_max(tq,axis=1))
+                        if c.getboolean('double_q', fallback=False):
+                            online_next = net(nxt, next_mask, 'online', reuse=True)
+                            greedy = tf.argmax(online_next, axis=1, output_type=tf.int32)
+                            bootstrap = tf.gather_nd(tq, tf.stack([tf.range(tf.shape(tq)[0]), greedy], axis=1))
+                        else:
+                            bootstrap = tf.reduce_max(tq, axis=1)
+                        y=tf.stop_gradient(reward+self.gamma*(1.-tf.cast(terminal,tf.float32))*bootstrap)
                         loss=tf.losses.huber_loss(y,selected)
                         grads=tf.gradients(loss,online);norm=tf.global_norm(grads)
                         clipped,_=tf.clip_by_global_norm(grads,c.getfloat('max_grad_norm'))
                         optimizer=tf.train.AdamOptimizer(lr,epsilon=c.getfloat('adam_epsilon'))
-                        metrics=dict(td_loss=loss,predicted_q=tf.reduce_mean(selected),target_q=tf.reduce_mean(y),grad_norm=norm)
+                        metrics=dict(td_loss=loss,td_abs=tf.reduce_mean(tf.abs(selected-y)),predicted_q=tf.reduce_mean(selected),target_q=tf.reduce_mean(y),grad_norm=norm)
                         with tf.control_dependencies(list(metrics.values())):
                             update=optimizer.apply_gradients(zip(clipped,online))
                         entry.update(next_obs=nxt,next_mask=next_mask,action=action,reward=reward,terminal=terminal,lr=lr,
@@ -144,7 +155,11 @@ class DQLController:
     @property
     def epsilon(self):
         from agents.controller import scheduled
-        return scheduled(self.config,'epsilon',self.scheduler_steps)
+        return scheduled(self.config,'epsilon',self.epsilon_steps)
+
+    @property
+    def epsilon_steps(self):
+        return self.scheduler_steps - self.exploration_start
 
     def reset(self):
         self.previous_done=True
@@ -181,24 +196,36 @@ class DQLController:
             self.replay.add(obs,decision[0],reward,next_obs,done)
             self.learning_steps+=1;self.scheduler_steps+=1
             if self.learning_steps>=self.config.getint('learning_starts') and self.replay.size>=self.batch and self.learning_steps%self.config.getint('update_interval')==0:
-                for i,p in enumerate(self.policies):
-                    index=self.rng['replay'].choice(self.replay.size,self.batch,replace=False)
-                    data=self.replay.sequences(i,index,self.sequence_length)
-                    feed={p[k]:v for k,v in data.items()};feed[p['lr']]=self.lr
-                    metrics,_=self.sess.run([p['metrics'],p['update']],feed)
-                    self.diagnostics.append(dict(metrics,agent=i,epsilon=self.epsilon,learning_steps=self.learning_steps))
-                self.backward_calls+=1;self.minibatch_updates+=1
-                self.batch_histogram[self.batch]=self.batch_histogram.get(self.batch,0)+1
+                batches = self.config.getint('updates_per_trigger')
+                for _ in range(batches):
+                    for i,p in enumerate(self.policies):
+                        index=self.rng['replay'].choice(self.replay.size,self.batch,replace=False)
+                        data=self.replay.sequences(i,index,self.sequence_length)
+                        feed={p[k]:v for k,v in data.items()};feed[p['lr']]=self.lr
+                        metrics,_=self.sess.run([p['metrics'],p['update']],feed)
+                        age = (self.replay.cursor - 1 - index) % self.replay.capacity
+                        metrics.update(replay_age_mean=float(np.mean(age)), replay_size=self.replay.size,
+                                       learning_rate=self.lr, epsilon=self.epsilon, agent=i,
+                                       learning_steps=self.learning_steps)
+                        for phase in range(int(p['q'].shape[-1])):
+                            metrics['phase_%d_samples' % phase] = int(np.sum(data['action'] == phase))
+                        self.diagnostics.append(metrics)
+                self.backward_calls+=1;self.minibatch_updates+=batches
+                self.batch_histogram[self.batch]=self.batch_histogram.get(self.batch,0)+batches
             if self.learning_steps%self.config.getint('target_interval')==0:self.sess.run(self.sync)
         self.previous_done=bool(done)
         return reward,clipped
 
     def state(self):
-        return dict(rng=self.rng.state(),history=[[o.copy() for o in h] for h in self.history],**{k:getattr(self,k) for k in ('learning_steps','scheduler_steps',
+        return dict(rng=self.rng.state(),history=[[o.copy() for o in h] for h in self.history],**{k:getattr(self,k) for k in ('learning_steps','scheduler_steps','exploration_start',
             'backward_calls','minibatch_updates','batch_histogram','previous_done')})
     def restore_state(self,state):
         import copy
         state=copy.deepcopy(state)
+        # Older full checkpoints used the learner's original exploration clock.
+        self.exploration_start = state.pop('exploration_start', 0)
+        if not 0 <= self.exploration_start <= state['scheduler_steps']:
+            raise ValueError('Invalid exploration origin in checkpoint')
         self.rng.restore(state['rng'])
         for k,v in state.items():
             if k!='rng':setattr(self,k,v)

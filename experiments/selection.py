@@ -53,7 +53,8 @@ class Selection:
     def terminal(self):
         if not self.history:return None
         if self.p.get('stopping_rule')=='full_horizon_v2':
-            if self.history[-1]['episode']>=self.p['max_episodes'][self.stage]:
+            horizon = self.p['max_episodes'][self.stage]
+            if horizon is not None and self.history[-1]['episode']>=horizon:
                 return 'max_budget_reached'
             return None
         if self.candidate():

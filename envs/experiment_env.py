@@ -64,7 +64,7 @@ def validate_visualization(enabled):
 
 class RevisedMixin:
     def __init__(self, network, family, output, seed=9001, visualization=False,
-                 config_path=None, audit=False):
+                 config_path=None, audit=False, demand_veh_h=None):
         validate_visualization(visualization)
         self.audit = audit
         self.collect_trips = False
@@ -72,7 +72,7 @@ class RevisedMixin:
         self.network = network
         self.work = Path(output).resolve()
         self.work.mkdir(parents=True, exist_ok=True)
-        self.groups = profiles(network)
+        self.groups = profiles(network, demand_veh_h)
         self.startups = []
         self.routes = {}
         self.rows = []
@@ -275,7 +275,7 @@ class MonacoEnvironment(RevisedMixin, RealNetEnv):
     pass
 
 
-def make_environment(network, family, output, seed=9001, visualization=False, config_path=None, audit=False):
+def make_environment(network, family, output, seed=9001, visualization=False, config_path=None, audit=False, demand_veh_h=None):
     cls = GridEnvironment if network == 'grid' else MonacoEnvironment
     return cls(network, family, output, seed, visualization=visualization,
-               config_path=config_path, audit=audit)
+               config_path=config_path, audit=audit, demand_veh_h=demand_veh_h)

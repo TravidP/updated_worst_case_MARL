@@ -34,7 +34,7 @@ MODEL_KEYS = {
         'adam_epsilon', 'buffer_size', 'epsilon_init', 'epsilon_min',
         'epsilon_decay', 'epsilon_decay_steps', 'updates_per_trigger',
         'update_interval', 'learning_starts', 'target_interval',
-        'num_fw', 'num_lstm', 'sequence_length',
+        'num_fw', 'num_lstm', 'sequence_length', 'q_architecture', 'double_q', 'num_fw2',
     },
 }
 ENV_COMMON = {
@@ -141,7 +141,7 @@ def load_controller_config(network, family, path=None, seed=1):
     required = set(MODEL_KEYS[family]) - {
         'lr_min', 'lr_decay_steps', 'entropy_coef_min', 'entropy_decay_steps',
         'epsilon_decay_steps', 'tf_operation_timeout_ms', 'tf_intra_op_threads',
-        'tf_inter_op_threads',
+        'tf_inter_op_threads', 'q_architecture', 'double_q', 'num_fw2',
     }
     _exact_keys(model, MODEL_KEYS[family], required, family)
     _exact_keys(env, ENV_COMMON | ENV_NETWORK[network], ENV_REQUIRED | ENV_NETWORK[network], network)
@@ -165,7 +165,7 @@ def load_controller_config(network, family, path=None, seed=1):
                       'value_coef', 'rmsp_alpha', 'rmsp_epsilon', 'adam_epsilon',
                       'epsilon_init', 'epsilon_min'}, family,
               allow_zero={'entropy_coef_init', 'entropy_coef_min', 'epsilon_min'})
-    _integers(model, {'sequence_length', 'batch_size', 'num_lstm', 'num_fw', 'num_fp',
+    _integers(model, {'sequence_length', 'batch_size', 'num_lstm', 'num_fw', 'num_fw2', 'num_fp',
                       'buffer_size', 'update_interval', 'updates_per_trigger',
                       'ppo_n_epoch', 'lr_decay_steps', 'entropy_decay_steps',
                       'epsilon_decay_steps', 'learning_starts', 'target_interval', 'tf_operation_timeout_ms',
@@ -180,7 +180,10 @@ def load_controller_config(network, family, path=None, seed=1):
         _validate_decay(model, 'epsilon', family)
         if model.getint('buffer_size') < model.getint('batch_size'):
             raise ValueError('Replay capacity must hold a minibatch')
-        if model.getint('updates_per_trigger') != 1:
+        if model.get('q_architecture', 'fc_lstm') not in ('fc_lstm', 'fc_fc', 'fc_fc_lstm'):
+            raise ValueError('Unknown Q network architecture')
+        _booleans(model, {'double_q'}, family)
+        if 'q_architecture' not in model and model.getint('updates_per_trigger') != 1:
             raise ValueError('DQL v8.1 requires one update per trigger')
         if not 0 <= model.getfloat('epsilon_min') <= model.getfloat('epsilon_init') <= 1:
             raise ValueError('epsilon values must satisfy 0 <= min <= init <= 1')

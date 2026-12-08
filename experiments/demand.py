@@ -8,11 +8,15 @@ ORDER = ['N_to_S', 'S_to_N', 'W_to_E', 'E_to_W', 'NW_to_SE', 'SE_to_NW',
          'SW_to_NE', 'NE_to_SW', 'Periphery_to_Center', 'Center_to_Periphery', 'Uniform']
 
 
-def original_profiles(network):
+def original_profiles(network, demand_veh_h=None):
     names = sorted(ORDER) if network == 'grid' else ORDER
     from experiments.protocol import root
     directory = root('assets') / network / 'demand'
     total = 3000. if network == 'grid' else 2383.3333
+    if demand_veh_h is not None:
+        total = float(demand_veh_h)
+        if not np.isfinite(total) or total <= 0:
+            raise ValueError('Positive finite expected demand required')
     result = []
     for name in names:
         path = directory / (name + '.csv')
@@ -29,8 +33,8 @@ def original_profiles(network):
     return result
 
 
-def profiles(network):
-    return original_profiles(network)
+def profiles(network, demand_veh_h=None):
+    return original_profiles(network, demand_veh_h)
 
 
 def mixture(groups, weights):
