@@ -26,6 +26,21 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(s.best['score'],89)
         with self.assertRaises(ValueError):s.add(800,88,'duplicate')
 
+    def test_december_continuation_pins_early_diagnostic_and_finishes_horizon(self):
+        from experiments.protocol import scientific_protocol
+        from experiments.selection import Selection
+        protocol = scientific_protocol()
+        protocol['continuation_early_diagnostic'] = True
+        selection = Selection('continue', protocol)
+        for ep in range(0, 5001, 100):
+            selection.add(ep, 20. if ep < 2000 else 10., f'ep-{ep}')
+            if ep < 5000:
+                self.assertIsNone(selection.terminal())
+        self.assertEqual(selection.early_stop['episode'], 0)
+        self.assertEqual(selection.early_stop['trigger_episode'], 1000)
+        self.assertEqual(selection.best['episode'], 2000)
+        self.assertEqual(selection.terminal(), 'max_budget_reached')
+
     def test_continuation_best_through_stopping(self):
         for improves in (True,False):
             selection=Selection('continue',dict(settings(),stopping_rule='patience_v1',patience=5))
@@ -124,6 +139,9 @@ class ProtocolTests(unittest.TestCase):
     def test_reward_reads_neighborhood_coefficient(self):
         q=QueueMetric({'a':['x'],'b':['y']},{'a':['b'],'b':['a']},.5)
         np.testing.assert_array_equal(q.rewards([[4,2]],'ma2c'),[-5,-4])
+        for family in ('dql', 'ppo'):
+            np.testing.assert_array_equal(q.rewards([[4,2]], family, 'ma2c_neighborhood'), [-5,-4])
+            np.testing.assert_array_equal(q.rewards([[4,2]], family), [-6,-6])
 
     def test_manifest_fail_closed(self):
         with tempfile.TemporaryDirectory() as d:

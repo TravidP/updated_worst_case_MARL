@@ -1,4 +1,5 @@
 """Wave-only observation contract for both networks, controllers and WCE."""
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,6 +11,7 @@ from envs.large_grid_env import STATE_NAMES as GRID_STATES
 from envs.real_net_env import STATE_NAMES as MONACO_STATES
 from experiments.configuration import load_controller_config
 from experiments.checkpoint import save_checkpoint, load_checkpoint
+from experiments.core import digest
 from agents.controller import Controller
 from agents.wce import WCE
 from test_learning import FakeEnv
@@ -58,7 +60,12 @@ class WaveObservationTests(unittest.TestCase):
                 expected = [1., 1., .4] if family == 'ma2c' else [1., 2.]
                 np.testing.assert_allclose(obs[0], expected)
                 self.assertEqual(len(obs[0]), env.n_s_ls[0])
-                np.testing.assert_array_equal(RevisedMixin.wce_observation(env), [1., 0., 2., 0.])
+                for block in (0, 5, 10, 0):
+                    np.testing.assert_array_equal(RevisedMixin.wce_observation(env, block),
+                                                  [1., 0., 2., 0., block / 10])
+                for block in (-1, 11):
+                    with self.assertRaises(ValueError):
+                        RevisedMixin.wce_observation(env, block)
 
     def test_controllers_reject_wait(self):
         for family in ('ma2c', 'dql', 'ppo'):
@@ -69,18 +76,24 @@ class WaveObservationTests(unittest.TestCase):
 
     def test_cnn_gcn_wce_update_and_checkpoint(self):
         for network, count, width in [('grid', 25, 6), ('monaco', 3, 4)]:
-            obs = np.linspace(0., 1., count * width).astype(np.float32)
+            waves = np.linspace(0., 1., count * width).astype(np.float32)
             env = SimpleNamespace(network=network, wce_nodes=list(range(count)),
                 feature_width=width, asset_hashes={'network': 'fixture'},
                 adjacency=lambda: np.eye(count, dtype=np.float32),
-                wce_observation=lambda: obs)
+                wce_observation=lambda block=0: np.append(waves,np.float32(block / 10)))
             model = WCE(env, 9001)
             try:
-                self.assertEqual(model.policy.ob_fw.shape.as_list(), [None, count * width])
+                self.assertEqual(model.policy.ob_fw.shape.as_list(), [None, count * width + 1])
+                self.assertEqual(model.signature['architecture_version'], 3)
+                mu, value = model.sess.run([model.policy.mu, model.policy.v],
+                    {model.policy.ob_fw:[env.wce_observation(0),env.wce_observation(10)]})
+                self.assertFalse(np.allclose(mu[0], mu[1]))
+                self.assertNotEqual(value[0],value[1])
                 if network == 'grid':
                     kernels = [v for v in model.trainable if 'conv2d/kernel' in v.name]
                     self.assertEqual(kernels[0].shape.as_list()[2], 6)
-                for _ in range(11):
+                for block in range(11):
+                    obs=env.wce_observation(block)
                     weights, logits, value = model.act(obs)
                     self.assertAlmostEqual(float(weights.sum()), 1.)
                     model.observe(obs, logits, value, 10.)
@@ -94,6 +107,14 @@ class WaveObservationTests(unittest.TestCase):
                         load_checkpoint(path, {'wce': restored})
                         for actual, expected in zip(restored.act(obs), model.act(obs)):
                             np.testing.assert_array_equal(actual, expected)
+                        manifest = json.loads((path/'manifest.json').read_text())
+                        manifest.pop('hash')
+                        manifest['signatures']['wce']['architecture_version'] = 2
+                        manifest['hash'] = digest(manifest)
+                        (path/'manifest.json').write_text(json.dumps(manifest))
+                        for inference in (True, False):
+                            with self.assertRaisesRegex(ValueError, 'signature mismatch'):
+                                load_checkpoint(path, {'wce':restored}, inference=inference)
                     finally:
                         restored.close()
             finally:

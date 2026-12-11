@@ -1,5 +1,8 @@
 # 03 五种续训与断点恢复任务
 
+12 月 8 日高密度分支以新版协议为准。DDQN 继承完整父学习器，探索率在新增 132,000 步内由 0.10 降至 0.01；PPO/MA2C 使用父 best 权重和新学习器。每个分支新增 5,000 回合。[本轮训练与验收](../../../reports/Discussion/training_orchestration_20261208.md)
+
+
 [单机自动编排与英文控制台](05_local_orchestration_zh.md)
 
 Online 分支分别画控制器与 WCE 的训练奖励，仅控制器参与外生需求验证。固定 WCE 仅推理，不产生 WCE 学习曲线。

@@ -31,7 +31,8 @@ class Selection:
         else:
             self.no_improvement_evals+=1
         self.history.append(row)
-        if (self.p.get('stopping_rule')=='full_horizon_v2' and self.stage!='continue'
+        if (self.p.get('stopping_rule')=='full_horizon_v2'
+                and (self.stage!='continue' or self.p.get('continuation_early_diagnostic', False))
                 and self.early_stop is None and self.candidate()):
             self.early_stop=dict(trigger_episode=episode, **self.best)
         return better

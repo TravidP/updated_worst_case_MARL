@@ -9,23 +9,31 @@ from agents.recurrent import window_lstm
 from agents.utils import fc
 
 class Replay:
+    schema = 2
+
     def __init__(self, capacity, dimensions):
         self.capacity=int(capacity); self.size=0; self.cursor=0
         self.arrays=[]
         for width in dimensions:
             self.arrays.append(dict(obs=np.empty((capacity,width),np.float32),
                 next_obs=np.empty((capacity,width),np.float32), action=np.empty(capacity,np.int32),
-                reward=np.empty(capacity,np.float32), terminal=np.empty(capacity,np.bool_)))
+                reward=np.empty(capacity,np.float32), terminal=np.empty(capacity,np.bool_),
+                episode_boundary=np.empty(capacity,np.bool_)))
 
-    def add(self, obs, actions, rewards, next_obs, terminal):
+    def add(self, obs, actions, rewards, next_obs, terminal, episode_boundary=None):
+        if episode_boundary is None:
+            episode_boundary = terminal
+        if terminal and not episode_boundary:
+            raise ValueError('A terminal state must end its episode')
         k=self.cursor
         for i,a in enumerate(self.arrays):
             for name,value in [('obs',obs[i]),('next_obs',next_obs[i]),('action',actions[i]),
-                               ('reward',rewards[i]),('terminal',terminal)]: a[name][k]=value
+                               ('reward',rewards[i]),('terminal',terminal),
+                               ('episode_boundary',episode_boundary)]: a[name][k]=value
         self.size=min(self.size+1,self.capacity); self.cursor=(k+1)%self.capacity
 
     def sequences(self, agent, indices, length):
-        """Left-pad histories, stopping at terminal or the oldest retained item.
+        """Left-pad histories, stopping at an episode boundary or the oldest retained item.
 
         Sample endpoints uniformly; only the endpoint contributes a TD loss.
         The preceding observations reconstruct memory under current parameters.
@@ -43,7 +51,7 @@ class Replay:
                 if k == oldest:
                     break
                 previous = (k - 1) % self.capacity
-                if data['terminal'][previous]:
+                if data['episode_boundary'][previous]:
                     break
                 k = previous
         next_obs = np.concatenate([obs[:, 1:], data['next_obs'][indices, None]], axis=1)
@@ -56,7 +64,7 @@ class Replay:
 
     def save(self, directory):
         directory=Path(directory);directory.mkdir()
-        (directory/'index.json').write_text(json.dumps(dict(size=self.size,cursor=self.cursor,capacity=self.capacity)))
+        (directory/'index.json').write_text(json.dumps(dict(schema=self.schema,size=self.size,cursor=self.cursor,capacity=self.capacity)))
         for i,a in enumerate(self.arrays):
             for start in range(0,self.size,4096):
                 np.savez_compressed(str(directory/('%d_%d.npz'%(i,start))),
@@ -64,12 +72,23 @@ class Replay:
 
     def load(self, directory):
         directory=Path(directory);index=json.loads((directory/'index.json').read_text())
+        schema = index.get('schema', 1)
+        if schema not in (1, self.schema):
+            raise ValueError('Unknown replay schema')
         if index['capacity']!=self.capacity or not 0<=index['size']<=self.capacity or not 0<=index['cursor']<self.capacity:
             raise ValueError('Replay identity mismatch')
         for i,a in enumerate(self.arrays):
             for start in range(0,index['size'],4096):
                 with np.load(str(directory/('%d_%d.npz'%(i,start))),allow_pickle=False) as data:
-                    for k,v in a.items(): v[start:min(start+4096,index['size'])]=data[k]
+                    chunk = slice(start, min(start + 4096, index['size']))
+                    for key, values in a.items():
+                        if schema == 1 and key == 'episode_boundary':
+                            # The original SUMO runner used its time limit as the only done signal.
+                            values[chunk] = data['terminal']
+                        elif schema == 1 and key == 'terminal':
+                            values[chunk] = False
+                        else:
+                            values[chunk] = data[key]
         self.size=index['size'];self.cursor=index['cursor']
 
 class DQLController:
@@ -80,6 +99,15 @@ class DQLController:
         self.family=family; self.training=training;self.config=env.config['MODEL_CONFIG'];c=self.config
         self.rng=Streams(seed);self.learning_steps=0;self.scheduler_steps=0
         self.exploration_start = 0
+        self.exploration_mode = 'baseline'
+        self.continuation_epsilon = None
+        if 'continuation_epsilon_init' in c:
+            self.continuation_epsilon = {
+                'epsilon_init': c['continuation_epsilon_init'],
+                'epsilon_min': c['epsilon_min'],
+                'epsilon_decay': 'linear',
+                'epsilon_decay_steps': c['continuation_epsilon_decay_steps'],
+            }
         self.backward_calls=0;self.minibatch_updates=0;self.batch_histogram={};self.diagnostics=[]
         self.previous_done=True
         self.batch=c.getint('batch_size');self.gamma=c.getfloat('gamma')
@@ -155,7 +183,8 @@ class DQLController:
     @property
     def epsilon(self):
         from agents.controller import scheduled
-        return scheduled(self.config,'epsilon',self.epsilon_steps)
+        schedule = self.continuation_epsilon if self.exploration_mode == 'continuation' else self.config
+        return scheduled(schedule,'epsilon',self.epsilon_steps)
 
     @property
     def epsilon_steps(self):
@@ -189,11 +218,12 @@ class DQLController:
             actions.append(int(self.rng['policy'].randint(values.shape[1])) if learning and self.rng['policy'].rand()<self.epsilon else int(np.argmax(values[0])))
         return actions,[],[]
 
-    def observe(self,obs,decision,rewards,next_obs,done,learning):
+    def observe(self,obs,decision,rewards,next_obs,done,learning,*,terminal=False):
+        """SUMO's done is a time limit; a true absorbing state can be marked explicitly."""
         reward,clipped=self.transform_rewards(rewards)
         if learning:
             if not self.training:raise ValueError('Inference-only controller')
-            self.replay.add(obs,decision[0],reward,next_obs,done)
+            self.replay.add(obs,decision[0],reward,next_obs,terminal,episode_boundary=done)
             self.learning_steps+=1;self.scheduler_steps+=1
             if self.learning_steps>=self.config.getint('learning_starts') and self.replay.size>=self.batch and self.learning_steps%self.config.getint('update_interval')==0:
                 batches = self.config.getint('updates_per_trigger')
@@ -217,13 +247,18 @@ class DQLController:
         return reward,clipped
 
     def state(self):
-        return dict(rng=self.rng.state(),history=[[o.copy() for o in h] for h in self.history],**{k:getattr(self,k) for k in ('learning_steps','scheduler_steps','exploration_start',
+        return dict(rng=self.rng.state(),history=[[o.copy() for o in h] for h in self.history],**{k:getattr(self,k) for k in ('learning_steps','scheduler_steps','exploration_start','exploration_mode',
             'backward_calls','minibatch_updates','batch_histogram','previous_done')})
     def restore_state(self,state):
         import copy
         state=copy.deepcopy(state)
         # Older full checkpoints used the learner's original exploration clock.
         self.exploration_start = state.pop('exploration_start', 0)
+        self.exploration_mode = state.pop('exploration_mode', 'baseline')
+        if self.exploration_mode not in ('baseline', 'continuation'):
+            raise ValueError('Unknown checkpoint exploration mode')
+        if self.exploration_mode == 'continuation' and self.continuation_epsilon is None:
+            raise ValueError('Checkpoint requires a continuation exploration schedule')
         if not 0 <= self.exploration_start <= state['scheduler_steps']:
             raise ValueError('Invalid exploration origin in checkpoint')
         self.rng.restore(state['rng'])

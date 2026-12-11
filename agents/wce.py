@@ -24,13 +24,13 @@ class WCE:
         self.macro_steps = 0
         self.graph = tf.Graph()
         size = len(env.wce_observation())
-        if size != len(env.wce_nodes) * env.feature_width:
-            raise ValueError('WCE requires one wave vector per node')
+        if size != len(env.wce_nodes) * env.feature_width + 1:
+            raise ValueError('WCE requires node waves followed by the normalized block index')
         self.signature = {'kind': 'wce', 'network': env.network, 'input_size': size,
                           'nodes': env.wce_nodes, 'features': env.feature_width,
                           'adjacency': env.adjacency().tolist(), 'assets': env.asset_hashes,
-                          'config': dict(self.config), 'architecture_version': 2,
-                          'observation': 'wave_v1',
+                          'config': dict(self.config), 'architecture_version': 3,
+                          'observation': 'wave_and_block_over_10_v1',
                           'protocol_version': '8.1', 'action_size': 11,
                           'reward': 'mean_queue_learner_boundary_scaled_v3'}
         with self.graph.as_default(), initialization_stream(self.rng['initialization']):
@@ -84,6 +84,9 @@ class WCE:
             advantages = returns - np.array([t[2] for t in self.pending])
             raw_advantage_mean = float(advantages.mean())
             raw_advantage_std = float(advantages.std())
+            # Returns become available together after the last block of the episode.
+            raw_by_block = {f'wce_raw_advantage_block_{block:02d}': float(adv)
+                            for block, adv in enumerate(advantages)}
             if self.config.getboolean('adv_norm'):
                 advantages = (advantages - raw_advantage_mean) / (raw_advantage_std + 1e-8)
             p = self.policy
@@ -93,6 +96,7 @@ class WCE:
                     p.entropy_coef: scheduled(self.config, 'entropy', self.updates)}
             values, _train = self.sess.run([p.metrics, p._train], feed)
             values = {key: float(value) for key, value in values.items()}
+            values.update(raw_by_block)
             values.update(
                 raw_reward_mean=float(np.mean([t[3] for t in self.pending])),
                 learner_reward_mean=float(np.mean([t[4] for t in self.pending])),

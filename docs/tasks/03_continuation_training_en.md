@@ -1,5 +1,8 @@
 # 03 Five-method continuation and recovery task
 
+For the December 8 campaign, each branch adds 5,000 episodes. DDQN restores the complete parent learner and decays epsilon from 0.10 to 0.01 in 132,000 new steps. PPO and MA2C restore the best policy weights and start a fresh learner. [December campaign protocol](../../../reports/Discussion/training_orchestration_20261208.md)
+
+
 [Local automation and workflow console](05_local_orchestration_en.md)
 
 Online branches show separate controller and WCE training rewards. Only the controller is validated under external demand. Fixed WCE is inference-only.

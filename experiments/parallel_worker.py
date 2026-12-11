@@ -47,6 +47,13 @@ def configure_model(task, config_path, output, smoke):
         model.update({k: str(v) for k,v in values.items()})
     else:
         family = alg
+    if task.get('reward_mode') == 'ma2c_neighborhood':
+        parser['ENV_CONFIG'].update(reward_mode='ma2c_neighborhood', coop_gamma='0.9')
+        parser['MODEL_CONFIG'].update(reward_norm='2000' if task['map'] == 'grid' else '200',
+                                      reward_clip='2')
+        if family == 'dql':
+            parser['MODEL_CONFIG'].update(continuation_epsilon_init='0.1',
+                                          continuation_epsilon_decay_steps='132000')
     # Compare before replacing on resume so an incompatible request cannot damage the run.
     import io
     buf = io.StringIO()

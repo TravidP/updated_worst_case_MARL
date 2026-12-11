@@ -51,6 +51,8 @@ class WCEAdvantageTests(unittest.TestCase):
                 self.assertEqual(model.updates,1)
                 self.assertEqual(model.pending,[])
                 self.assertAlmostEqual(model.diagnostics[0]['raw_advantage_mean'],float(raw.mean()))
+                np.testing.assert_array_equal(
+                    [model.diagnostics[0][f'wce_raw_advantage_block_{i:02d}'] for i in range(11)], raw)
                 if enabled:self.assertAlmostEqual(model.diagnostics[0]['advantage_mean'],0.,places=6)
 
 if __name__=='__main__':unittest.main()

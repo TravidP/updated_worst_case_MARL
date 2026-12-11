@@ -74,18 +74,22 @@ class QueueMetric:
             raise ValueError('A monitored lane belongs to multiple controller nodes')
         self.neighbors = neighbors
 
-    def rewards(self, samples, family):
+    def rewards(self, samples, family, reward_mode=None):
         samples = np.asarray(samples, dtype=float)
         if samples.ndim != 2 or samples.shape[1] != len(self.lanes) or not len(samples):
             raise ValueError('Invalid queue sample dimensions')
         if not np.all(np.isfinite(samples)) or np.any(samples < 0):
             raise ValueError('Invalid queue values')
         local = np.array([samples[-1, self.indices[n]].sum() for n in self.nodes])
-        if family == 'ma2c':
+        if reward_mode is None:
+            reward_mode = 'ma2c_neighborhood' if family == 'ma2c' else 'global_queue'
+        if reward_mode == 'ma2c_neighborhood':
             reward = [-local[i] - self.coop_gamma * sum(local[self.nodes.index(k)] for k in self.neighbors[n])
                       for i, n in enumerate(self.nodes)]
-        else:
+        elif reward_mode == 'global_queue':
             reward = np.repeat(-local.sum(), len(local))
+        else:
+            raise ValueError('Unknown controller reward mode: ' + str(reward_mode))
         return np.asarray(reward)
 
     @staticmethod

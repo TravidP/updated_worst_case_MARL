@@ -1,5 +1,8 @@
 # Traffic signal control under changing demand
 
+
+The December 8 congestion campaign uses the versioned DDQN continuation protocol. A new DDQN branch restores the complete validation-best learner, including target network, Adam and replay, then decays exploration from 0.10 to 0.01 over its first 132,000 new environment steps. Each branch adds 5,000 episodes. PPO and MA2C load the parent's best weights with a fresh learner. The Experiment 02 defaults below describe its historical runs. [December training plan](../reports/Discussion/training_orchestration_20261208.md) · [Final evaluation](../reports/Discussion/final_evaluation_20261208.md)
+
 This experiment compares five ways to continue training a traffic signal controller under changing traffic demand. We use three controllers (MA2C, PPO and DQL) on two SUMO networks (a 5 × 5 grid and the Monaco subnet). An offline WCE policy learns to generate demand that increases queueing against a fixed signal controller.
 
 **Review status, 20 November 2026.** Development tuning closed at the operator-selected 15:30 CET snapshot. Fourteen of the 24 candidates had reached 1,000 episodes at the cutoff. The other ten had shorter validation histories. The six selected configurations are ready for review. Formal training and the final test suite await manual release.

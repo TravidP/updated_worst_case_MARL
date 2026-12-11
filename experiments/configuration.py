@@ -33,12 +33,13 @@ MODEL_KEYS = {
     'dql': COMMON_MODEL | {
         'adam_epsilon', 'buffer_size', 'epsilon_init', 'epsilon_min',
         'epsilon_decay', 'epsilon_decay_steps', 'updates_per_trigger',
+        'continuation_epsilon_init', 'continuation_epsilon_decay_steps',
         'update_interval', 'learning_starts', 'target_interval',
         'num_fw', 'num_lstm', 'sequence_length', 'q_architecture', 'double_q', 'num_fw2',
     },
 }
 ENV_COMMON = {
-    'observation',
+    'observation', 'reward_mode',
     'clip_wave', 'control_interval_sec', 'agent', 'coop_gamma',
     'data_path', 'episode_length_sec', 'norm_wave', 'coef_wait',
     'objective', 'scenario', 'yellow_interval_sec',
@@ -142,11 +143,14 @@ def load_controller_config(network, family, path=None, seed=1):
         'lr_min', 'lr_decay_steps', 'entropy_coef_min', 'entropy_decay_steps',
         'epsilon_decay_steps', 'tf_operation_timeout_ms', 'tf_intra_op_threads',
         'tf_inter_op_threads', 'q_architecture', 'double_q', 'num_fw2',
+        'continuation_epsilon_init', 'continuation_epsilon_decay_steps',
     }
     _exact_keys(model, MODEL_KEYS[family], required, family)
     _exact_keys(env, ENV_COMMON | ENV_NETWORK[network], ENV_REQUIRED | ENV_NETWORK[network], network)
     if env.get('observation') != 'wave':
         raise ValueError('Standalone observations must be wave only')
+    if 'reward_mode' in env and env['reward_mode'] not in ('ma2c_neighborhood', 'global_queue'):
+        raise ValueError('Unknown controller reward mode')
     expected_scenario = 'large_grid' if network == 'grid' else 'real_net'
     if env.get('agent') != family or env.get('scenario') != expected_scenario:
         raise ValueError('Configuration identity does not match {}/{}'.format(network, family))
@@ -168,7 +172,8 @@ def load_controller_config(network, family, path=None, seed=1):
     _integers(model, {'sequence_length', 'batch_size', 'num_lstm', 'num_fw', 'num_fw2', 'num_fp',
                       'buffer_size', 'update_interval', 'updates_per_trigger',
                       'ppo_n_epoch', 'lr_decay_steps', 'entropy_decay_steps',
-                      'epsilon_decay_steps', 'learning_starts', 'target_interval', 'tf_operation_timeout_ms',
+                      'epsilon_decay_steps', 'continuation_epsilon_decay_steps',
+                      'learning_starts', 'target_interval', 'tf_operation_timeout_ms',
                       'tf_intra_op_threads', 'tf_inter_op_threads'}, family)
     _booleans(model, {'adv_norm', 'ppo_adv_norm'}, family)
     if not 0 < model.getfloat('gamma') <= 1:
@@ -187,6 +192,12 @@ def load_controller_config(network, family, path=None, seed=1):
             raise ValueError('DQL v8.1 requires one update per trigger')
         if not 0 <= model.getfloat('epsilon_min') <= model.getfloat('epsilon_init') <= 1:
             raise ValueError('epsilon values must satisfy 0 <= min <= init <= 1')
+        continuation_keys = {'continuation_epsilon_init', 'continuation_epsilon_decay_steps'}
+        if continuation_keys & set(model):
+            if not continuation_keys <= set(model):
+                raise ValueError('DDQN continuation requires both exploration schedule settings')
+            if not model.getfloat('epsilon_min') <= model.getfloat('continuation_epsilon_init') <= 1:
+                raise ValueError('Continuation epsilon must be between epsilon_min and 1')
     if family == 'ppo':
         if not 0 < model.getfloat('ppo_clip_ratio') < 1 or model.getint('ppo_n_epoch') < 1:
             raise ValueError('Invalid PPO clip ratio or epoch count')

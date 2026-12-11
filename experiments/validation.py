@@ -14,11 +14,11 @@ from experiments.protocol import root, settings
 
 def seed(*parts):return int(digest(list(parts))[:8],16)%2147483646+1
 
-def validation_manifest(network, design_seed, frozen=False):
+def validation_manifest(network, design_seed, frozen=False, demand_veh_h=None):
     """One fixed DR sequence; realization zero is the routine validation."""
     from experiments.demand import profiles
     from experiments.core import file_hash
-    groups = profiles(network)
+    groups = profiles(network, demand_veh_h)
     p = settings()
     rng = np.random.RandomState(design_seed)
     names = [g['name'] for g in groups]
@@ -29,6 +29,7 @@ def validation_manifest(network, design_seed, frozen=False):
                 split='validation', frozen=frozen, profile_names=names,
                 profiles_hash=digest(groups),
                 network_hash=file_hash(root('assets')/network/'network.net.xml'),
+                **({'demand_veh_h':float(demand_veh_h)} if demand_veh_h is not None else {}),
                 scenarios=[dict(id='dr_sequence', horizon=p['validation_seconds'],
                                 generation_seed=int(design_seed), profile_names=names, blocks=blocks)])
 
@@ -50,7 +51,10 @@ def load_manifest(path,network,publication=False,split='validation'):
     if split == 'validation':
         from experiments.demand import profiles
         from experiments.core import file_hash
-        groups = profiles(network)
+        rate = manifest.get('demand_veh_h')
+        if 'demand_veh_h' in manifest and (type(rate) not in (int,float) or not np.isfinite(rate) or rate <= 0):
+            raise ValueError('Validation demand_veh_h must be a positive finite number')
+        groups = profiles(network, rate)
         names = [g['name'] for g in groups]
         if manifest.get('validation_schema') != p['validation_schema'] or len(scenarios) != 1:
             raise ValueError('Validation requires one dr_sequence_v1 scenario')
@@ -155,10 +159,15 @@ def worker(request):
             env.reset_episode(1,evaluation=True)
             ctrl=Controller(env,request['controller'],request['seed'],training=False)
             is_wce=request.get('stage')=='wce'
+            generator=request.get('generator','wce')
+            if is_wce and generator not in ('wce','domain_randomization'):
+                raise ValueError('Unknown demand generator')
             parent=request['parent'] if is_wce else request['checkpoint']
             load_checkpoint(parent,{'controller':ctrl},inference=True)
             if is_wce:
-                wce=WCE(env,request['seed'],training=False);load_checkpoint(request['checkpoint'],{'wce':wce},inference=True)
+                if generator == 'wce':
+                    wce=WCE(env,request['seed'],training=False)
+                    load_checkpoint(request['checkpoint'],{'wce':wce},inference=True)
                 scenes=[dict(id='wce',horizon=6600)]
             else:scenes=request['manifest']['scenarios']
             for scene in scenes:
@@ -173,6 +182,8 @@ def worker(request):
                 if not is_wce and horizon != scene['horizon']:
                     raise ValueError('Controller validation must run the complete sequence')
                 block_seconds=request.get('pilot_block_seconds',600)
+                if is_wce and horizon != 11 * block_seconds:
+                    raise ValueError('WCE validation requires eleven complete blocks')
                 for index in request.get('indices', range(request.get('start',0),request['repeats'])):
                     from experiments.dispatch import pause_requested
                     if request.get("rows_directory") and pause_requested():
@@ -183,7 +194,10 @@ def worker(request):
                     obs=env.reset_episode(rs,evaluation=True,horizon=horizon);ctrl.reset()
                     if request.get('detail', False):env.metrics.enable_detail(horizon)
                     ctrl.rng.rng['policy']=np.random.RandomState(seed(namespace,scene['id'],index,'policy'))
-                    if wce:wce.rng.rng['wce']=np.random.RandomState(seed(namespace,index,'wce'))
+                    if is_wce:
+                        generator_seed=seed(namespace,index,'wce')
+                        generator_rng=np.random.RandomState(generator_seed)
+                        if wce:wce.rng.rng['wce']=generator_rng
                     hashes=[]
                     if not is_wce:
                         vehicles,h=traffic(env,scene,namespace,index);env.inject(vehicles);hashes.append(h)
@@ -192,16 +206,26 @@ def worker(request):
                     track_reward=(request.get('stage') in ('parent','continue','wce') or request.get('detailed_rewards',False))
                     for step in range(horizon//5):
                         if is_wce and step%(block_seconds//5)==0:
-                            weights,_,_=wce.act(env.wce_observation())
-                            vehicles=indexed_demand(mixture(env.groups,weights),0,step//120,seed(namespace,index,'traffic'),env) if block_seconds==600 else __import__('experiments.demand',fromlist=['materialize']).materialize(mixture(env.groups,weights),step*5,block_seconds,np.random.RandomState(seed(namespace,index,step,'traffic')),env.resolve_route,'b%d'%step)
+                            block=step//(block_seconds//5)
+                            if wce:
+                                weights,_,_=wce.act(env.wce_observation(block))
+                            else:
+                                weights=generator_rng.dirichlet(np.ones(11))
+                            rates=mixture(env.groups,weights)
+                            if block_seconds==600:
+                                vehicles=indexed_demand(rates,0,block,seed(namespace,index,'traffic'),env)
+                            else:
+                                from experiments.demand import materialize
+                                vehicles=materialize(rates,step*5,block_seconds,np.random.RandomState(seed(namespace,index,step,'traffic')),env.resolve_route,'b%d'%step)
                             env.inject(vehicles);hashes.append(digest(vehicles))
                         decision=ctrl.act(obs,env,False);obs,reward,done=env.step(decision[0])
                         ctrl.previous_done=done
                         if track_reward and is_wce and (step+1)*5 % block_seconds==0:
                             total=env.metrics.total
                             raw=(total-block_total)/block_seconds
-                            learner,_=wce.transform_reward(raw)
-                            rewards.add(raw,learner)
+                            if wce:
+                                learner,_=wce.transform_reward(raw)
+                                rewards.add(raw,learner)
                             block_total=total
                         elif track_reward and not is_wce:
                             learner,_=ctrl.transform_rewards(reward)
@@ -226,6 +250,9 @@ def worker(request):
                         from experiments.tripinfo import attach_trip_metrics
                         attach_trip_metrics(result, env.finish_tripinfo())
                     if not is_wce:result['blocks']=block_scores
+                    else:
+                        result.update(generator=generator, generator_seed=generator_seed,
+                                      arrival_seed=seed(namespace,index,'traffic'))
                     rows.append(result)
                     if env.audit and request.get('audit_output'):
                         env.export_episode(Path(request['audit_output'])/(digest([scene['id'],index])[:16]))
@@ -234,9 +261,14 @@ def worker(request):
                         identity=request['row_identity']
                         atomic_gzip_json(Path(request['rows_directory'])/(scene['id']+'_%02d.json.gz'%index),
                                          dict(identity=identity, row=result, hash=digest(result)))
+                        if request.get('progress_file'):
+                            atomic_json(request['progress_file'], dict(phase='holdout',
+                                completed=request['completed_before']+len(rows), total=request['holdout_total'],
+                                arm=request['holdout_arm'], updated=time.time()))
                     if request.get('tripinfo',False):env.trip_file.unlink(missing_ok=True)
             scores=[np.mean([r['mean_queue'] for r in rows if r['scenario']==s['id']]) for s in scenes]
-            return dict(score=float(np.mean(scores)),rollouts=rows,checkpoint_hash=inspect_checkpoint(request['checkpoint'])['hash'])
+            checkpoint=request.get('checkpoint') or parent
+            return dict(score=float(np.mean(scores)),rollouts=rows,checkpoint_hash=inspect_checkpoint(checkpoint)['hash'])
         finally:
             if ctrl:ctrl.close()
             if wce:wce.close()

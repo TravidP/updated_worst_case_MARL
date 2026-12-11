@@ -86,6 +86,7 @@ class RevisedMixin:
         self.config = config
         self.wce_config = wce
         cfg = config['ENV_CONFIG']
+        self.reward_mode = cfg.get('reward_mode')
         self.net_file = root('assets') / network / 'network.net.xml'
         add_file = root('assets') / network / 'detectors.add.xml'
         cfg['data_path'] = str(root('assets') / network)
@@ -167,7 +168,11 @@ class RevisedMixin:
         self.train_mode = not evaluation
         self.seed = int(seed)
         self.init_test_seeds([int(seed)])
-        return TrafficSimulator.reset(self, gui=self.visualization, test_ind=0)
+        observation = TrafficSimulator.reset(self, gui=self.visualization, test_ind=0)
+        sensor = getattr(self, 'route_observation', None)
+        if sensor is not None:
+            sensor.reset()
+        return observation
 
     def finish_tripinfo(self):
         """Close SUMO so XML is complete; caller removes it after saving the row."""
@@ -203,9 +208,12 @@ class RevisedMixin:
             self.scheduled += 1
 
     def _simulate(self, seconds):
+        sensor = getattr(self, 'route_observation', None)
         for _ in range(seconds):
             self.sim.simulationStep()
             self.cur_sec += 1
+            if sensor is not None:
+                sensor.sample()
             queue = [self.sim.lane.getSubscriptionResults(l)[tc.LAST_STEP_VEHICLE_HALTING_NUMBER]
                      for l in self.metric.lanes]
             vehicles = self.sim.vehicle.getIDList()
@@ -231,21 +239,24 @@ class RevisedMixin:
         self._simulate(yellow)
         self._set_phase(actions, 'green', green)
         self._simulate(green)
-        rewards = self.metric.rewards([self.metrics.last_lanes], self.agent)
+        rewards = self.metric.rewards([self.metrics.last_lanes], self.agent, self.reward_mode)
         if not np.all(np.isfinite(rewards)):
             raise FloatingPointError('Nonfinite controller reward')
         if self.audit:
             self.controller_rows.append(dict(time=self.cur_sec,actions=list(map(int,actions)),rewards=list(map(float,rewards))))
         return self._get_state(), rewards, self.cur_sec == self.episode_length_sec
 
-    def wce_observation(self):
-        """Node-major wave features only, padded to a common lane width."""
+    def wce_observation(self, block=0):
+        """Padded node-major waves and the current 600-second block's position."""
+        if not isinstance(block, (int, np.integer)) or not 0 <= block <= 10:
+            raise ValueError('WCE block index must be in 0..10')
         self._measure_state_step()
         features = []
         for name in self.wce_nodes:
             node = self.nodes[name]
             wave = np.pad(node.wave_state, (0, self.feature_width - len(node.wave_state)), 'constant')
             features.extend(wave)
+        features.append(block / 10.)
         return np.asarray(features, dtype=np.float32)
 
     def adjacency(self):

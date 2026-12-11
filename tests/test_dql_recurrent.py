@@ -9,11 +9,11 @@ from test_learning import FakeEnv
 
 
 class RecurrentDQLTests(unittest.TestCase):
-    def test_replay_terminal_padding_and_wraparound(self):
+    def test_replay_truncation_padding_and_wraparound(self):
         replay = Replay(5, [1])
         for step in range(8):
-            replay.add([[step]], [0], [step], [[step + 1]], step == 4)
-        # Retained chronological values: 3, 4 (terminal), 5, 6, 7.
+            replay.add([[step]], [0], [step], [[step + 1]], False, episode_boundary=step == 4)
+        # Retained chronological values: 3, 4 (time limit), 5, 6, 7.
         batch = replay.sequences(0, [4, 0, 2, 3], 4)
         np.testing.assert_array_equal(batch['obs'][:, :, 0],
                                       [[0, 0, 3, 4], [0, 0, 0, 5], [0, 5, 6, 7], [0, 0, 0, 3]])
@@ -21,7 +21,31 @@ class RecurrentDQLTests(unittest.TestCase):
                                       [[0, 0, 1, 1], [0, 0, 0, 1], [0, 1, 1, 1], [0, 0, 0, 1]])
         np.testing.assert_array_equal(batch['next_obs'][:, :, 0],
                                       [[0, 3, 4, 5], [0, 0, 5, 6], [5, 6, 7, 8], [0, 0, 3, 4]])
-        np.testing.assert_array_equal(batch['terminal'], [True, False, False, False])
+        np.testing.assert_array_equal(batch['terminal'], [False] * 4)
+
+    def test_legacy_replay_migrates_time_limits_and_rejects_unknown_schema(self):
+        import json
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work)
+            index = dict(capacity=3, size=3, cursor=1)
+            (path/'index.json').write_text(json.dumps(index))
+            np.savez_compressed(path/'0_0.npz', obs=[[3], [1], [2]], next_obs=[[4], [2], [3]],
+                                action=[0,0,0], reward=[0,0,0], terminal=[False,False,True])
+            replay = Replay(3, [1])
+            replay.load(path)
+            batch = replay.sequences(0, [0,2], 3)
+            np.testing.assert_array_equal(batch['mask'], [[0,0,1],[0,1,1]])
+            np.testing.assert_array_equal(batch['terminal'], [False,False])
+            replay.save(path/'v2')
+            restored = Replay(3, [1])
+            restored.load(path/'v2')
+            np.testing.assert_array_equal(restored.arrays[0]['episode_boundary'], [False,False,True])
+            (path/'index.json').write_text(json.dumps(dict(index, schema=99)))
+            with self.assertRaisesRegex(ValueError, 'schema'):
+                replay.load(path)
 
     def test_batched_gates_match_existing_lstm_and_ignore_padding(self):
         with tf.Graph().as_default():
@@ -107,7 +131,7 @@ class RecurrentDQLTests(unittest.TestCase):
                     learner.close()
                     resumed.close()
 
-    def test_act_replay_context_reset_and_terminal_target(self):
+    def test_time_limit_bootstraps_and_true_terminal_cuts_target(self):
         env = FakeEnv('dql')
         env.config['MODEL_CONFIG']['sequence_length'] = '3'
         model = Controller(env, 'dql', 9001)
@@ -119,14 +143,26 @@ class RecurrentDQLTests(unittest.TestCase):
             p = model.policies[0]
             batch = model.replay.sequences(0, [4], 3)
             np.testing.assert_array_equal(batch['obs'][0], model.history[0])
+            self.assertFalse(batch['terminal'][0])
+            self.assertTrue(model.replay.arrays[0]['episode_boundary'][4])
+            with model.graph.as_default():
+                variables = [v for v in model.target if v.name.startswith('agent0/')]
+                model.sess.run([tf.assign(v, tf.zeros_like(v)) for v in variables])
+                bias = next(v for v in variables if v.name.endswith('/q/bias:0'))
+                model.sess.run(tf.assign(bias, [2.,2.]))
             feed = {p[k]: v for k, v in batch.items()}
             target = model.sess.run(p['target'], feed)
-            np.testing.assert_array_equal(target, batch['reward'])
+            np.testing.assert_allclose(target, batch['reward'] + model.gamma * 2.)
             self.assertTrue(any('/lstm/wh' in v.name for v in model.online))
             model.assert_finite()
-            # A terminal observation clears temporal context before the next action.
-            model.act(obs, env, False)
+            decision = model.act(obs, env, True)
             self.assertEqual(len(model.history[0]), 1)
+            model.observe(obs, decision, [-2,-3], obs, True, True, terminal=True)
+            batch = model.replay.sequences(0, [5], 3)
+            np.testing.assert_array_equal(batch['mask'], [[0.,0.,1.]])
+            self.assertTrue(batch['terminal'][0])
+            np.testing.assert_array_equal(model.sess.run(p['target'], {p[k]: v for k,v in batch.items()}),
+                                          batch['reward'])
             model.reset()
             self.assertEqual(model.history, [[], []])
             model.act(obs, env, False)

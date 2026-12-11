@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+import numpy as np
 
 from agents.controller import Controller
 from experiments import parallel_worker
@@ -14,6 +15,61 @@ from test_learning import FakeEnv
 
 
 class ContinuousDQNTests(unittest.TestCase):
+    def test_ddqn_continuation_keeps_full_learner_and_has_its_own_epsilon_clock(self):
+        from experiments.runner import initialize_continuation
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work)
+            env = FakeEnv('dql')
+            cfg = env.config['MODEL_CONFIG']
+            cfg['double_q'] = 'true'
+            cfg['q_architecture'] = 'fc_fc'
+            policy = 'ddqn_full_parent_others_weights_v1'
+            parent = Controller(env, 'dql', 11)
+            branch = Controller(env, 'dql', 11)
+            restored = Controller(env, 'dql', 11)
+            try:
+                # The episode-zero validation best is a valid, empty full checkpoint.
+                self.assertEqual(parent.epsilon, 1.)
+                save_checkpoint(path/'zero', {'controller':parent}, {'episode':0})
+                self.assertEqual(initialize_continuation(branch, path/'zero', policy=policy), {'episode':0})
+                self.assertEqual((branch.epsilon_steps, branch.exploration_mode), (0,'continuation'))
+                self.assertAlmostEqual(branch.epsilon, .1)
+                self.assertEqual(branch.replay.size, 0)
+
+                obs = [np.ones(4, np.float32)] * 2
+                for step in range(6):
+                    decision = parent.act(obs, env, True)
+                    parent.observe(obs, decision, [-1,-2], obs, step == 5, True)
+                save_checkpoint(path/'parent', {'controller':parent}, {'episode':1})
+                initialize_continuation(branch, path/'parent', policy=policy)
+                self.assertEqual((branch.exploration_start, branch.learning_steps), (6,6))
+                self.assertEqual((branch.replay.size, branch.minibatch_updates), (6,parent.minibatch_updates))
+                self.assertEqual(branch.rng['replay'].rand(), parent.rng['replay'].rand())
+                for a,b in zip(parent.sess.run(parent.variables), branch.sess.run(branch.variables)):
+                    np.testing.assert_array_equal(a,b)
+                for a,b in zip(parent.replay.arrays, branch.replay.arrays):
+                    for field in a:
+                        np.testing.assert_array_equal(a[field][:6], b[field][:6])
+                # Only training steps advance the stage clock. Resume keeps its origin and mode.
+                branch.act(obs, env, False)
+                self.assertEqual(branch.epsilon_steps, 0)
+                branch.learning_steps += 66000
+                branch.scheduler_steps += 66000
+                self.assertAlmostEqual(branch.epsilon, .055)
+                save_checkpoint(path/'resume', {'controller':branch}, {'episode':50})
+                load_checkpoint(path/'resume', {'controller':restored})
+                self.assertEqual((restored.exploration_mode, restored.exploration_start,
+                                  restored.learning_steps, restored.epsilon_steps), ('continuation',6,66006,66000))
+                self.assertAlmostEqual(restored.epsilon, .055)
+                restored.scheduler_steps += 66000
+                self.assertAlmostEqual(restored.epsilon, .01)
+                restored.scheduler_steps += 1000
+                self.assertAlmostEqual(restored.epsilon, .01)
+            finally:
+                parent.close()
+                branch.close()
+                restored.close()
+
     def test_only_formal_seed11_dqn_owns_a_continuous_budget(self):
         task = dict(id='C01', map='grid', kind='formal', seed=11, algorithm='ddqn', flow=3000.)
         with tempfile.TemporaryDirectory() as work:

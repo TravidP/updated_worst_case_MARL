@@ -649,13 +649,14 @@ class GaussianCNNACPolicy(ACPolicy):
             # 2. CNN Architecture
             # We assume n_s corresponds to a 5x5 grid with C channels flattened
             grid_size = 5
-            channels = int(n_s / (grid_size * grid_size))
-            ob_reshaped = tf.reshape(self.ob_fw, [-1, grid_size, grid_size, channels])
+            channels = (n_s - 1) // (grid_size * grid_size)
+            ob_reshaped = tf.reshape(self.ob_fw[:, :-1], [-1, grid_size, grid_size, channels])
 
             conv1 = tf.layers.conv2d(ob_reshaped, filters=32, kernel_size=3, padding='same', activation=tf.nn.relu)
             conv2 = tf.layers.conv2d(conv1, filters=64, kernel_size=3, padding='valid', activation=tf.nn.relu)
             flat = tf.layers.flatten(conv2)
-            fc = tf.layers.dense(flat, 128, activation=tf.nn.relu)
+            features = tf.concat([flat, self.ob_fw[:, -1:]], axis=1)
+            fc = tf.layers.dense(features, 128, activation=tf.nn.relu)
 
             # 3. Continuous Output Heads
             # mu: The mean of the action distribution
@@ -781,7 +782,7 @@ class GaussianGCNACPolicy(ACPolicy):
             
             # --- GCN Forward Pass ---
             # 1. Reshape Input: [Batch, Nodes * Features] -> [Batch, Nodes, Features]
-            h = tf.reshape(self.ob_fw, [-1, self.num_nodes, self.features_per_node])
+            h = tf.reshape(self.ob_fw[:, :-1], [-1, self.num_nodes, self.features_per_node])
             
             # 2. Graph Convolution Layer 1
             # AXW
@@ -795,7 +796,8 @@ class GaussianGCNACPolicy(ACPolicy):
             graph_embedding = tf.reduce_max(h, axis=1) 
             
             # 5. Dense Layers
-            fc = tf.layers.dense(graph_embedding, 128, activation=tf.nn.relu)
+            features = tf.concat([graph_embedding, self.ob_fw[:, -1:]], axis=1)
+            fc = tf.layers.dense(features, 128, activation=tf.nn.relu)
             
             # 6. Heads
             self.mu = tf.layers.dense(fc, n_a)

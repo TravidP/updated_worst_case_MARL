@@ -19,8 +19,17 @@ from experiments.validation import load_manifest, evaluate, indexed_demand
 from experiments.dispatch import pause_requested
 from experiments.metrics import Diagnostics, RewardMean
 
-def initialize_continuation(controller, checkpoint):
-    """Seed a newly constructed learner with the selected parent's policy weights."""
+def initialize_continuation(controller, checkpoint, *, policy='parent_best_weights_fresh_learner'):
+    """Fork the selected parent. New DDQN campaigns also inherit the parent learner and RNGs."""
+    if policy not in ('parent_best_weights_fresh_learner', 'ddqn_full_parent_others_weights_v1'):
+        raise ValueError('Unknown continuation initialization policy: ' + str(policy))
+    if policy == 'ddqn_full_parent_others_weights_v1' and controller.family == 'dql':
+        if not controller.config.getboolean('double_q', fallback=False) or controller.continuation_epsilon is None:
+            raise ValueError('Full-state continuation requires DDQN and a continuation exploration schedule')
+        parent_state = load_checkpoint(checkpoint, {'controller': controller})
+        controller.exploration_start = controller.scheduler_steps
+        controller.exploration_mode = 'continuation'
+        return parent_state
     load_checkpoint(checkpoint, {'controller': controller}, inference=True)
     if controller.family == 'dql':
         controller.sess.run(controller.sync)
@@ -191,6 +200,10 @@ def _run(args,run,p,manifest,mhash,parallel=None):
             if args.stage=='wce':
                 parent_state=load_checkpoint(args.parent,{'controller':ctrl},inference=True)
                 ctrl.learning_steps=parent_state['initial_steps']+parent_state['stage_steps']
+            elif args.stage=='continue' and not args.resume:
+                parent_state=initialize_continuation(ctrl,args.parent,policy=p['continuation_controller_init'])
+                if parent_state is not None:
+                    streams.restore(parent_state['streams'])
             elif args.parent and parallel and (offset or continuous) and not args.resume:
                 parent_state=load_checkpoint(args.parent,{'controller':ctrl})
                 if parent_state['episode'] != spec['baseline_history']['stages'][-1]['episodes']:
@@ -200,8 +213,6 @@ def _run(args,run,p,manifest,mhash,parallel=None):
                     # Preserve the learning rate, optimizer and target-sync clocks.
                     # Only the exploration schedule restarts at the formal boundary.
                     ctrl.exploration_start = ctrl.scheduler_steps
-            elif args.stage=='continue' and not args.resume:
-                initialize_continuation(ctrl,args.parent)
             initial_steps=ctrl.learning_steps
             use_wce=args.stage=='wce' or (args.stage=='continue' and args.method in ('fixed_wce','online_wce'))
             if use_wce:
@@ -272,8 +283,12 @@ def _run(args,run,p,manifest,mhash,parallel=None):
             def learner_counters():
                 if not parallel:
                     return {}
+                wce_stats = (dict(wce_updates=wce.updates, wce_macro_steps=wce.macro_steps)
+                             if wce and wce.training else {})
+                if not ctrl.training:
+                    return wce_stats
                 stats = dict(minibatch_updates=int(ctrl.minibatch_updates),
-                             backward_calls=int(ctrl.backward_calls),learning_rate=float(ctrl.lr))
+                             backward_calls=int(ctrl.backward_calls),learning_rate=float(ctrl.lr), **wce_stats)
                 if args.controller == 'dql':
                     stats.update(target_sync_count=ctrl.learning_steps//ctrl.config.getint('target_interval'),
                                  replay_size=ctrl.replay.size,epsilon=float(ctrl.epsilon),epsilon_steps=ctrl.epsilon_steps)
@@ -287,7 +302,7 @@ def _run(args,run,p,manifest,mhash,parallel=None):
                     validation=[dict(episode=r['episode'],score=r['score']) for r in selection.history]
                                if spec.get('kind') == 'screen' else None,
                     cumulative_episode=offset+episode, learning_steps=ctrl.learning_steps,
-                    stage_steps=stage_steps, **(learner_counters() if continuous else {})))
+                    stage_steps=stage_steps, **learner_counters()))
             def validate():
                 nonlocal best_full
                 progress('validation')
@@ -337,7 +352,7 @@ def _run(args,run,p,manifest,mhash,parallel=None):
                 for block in range(11):
                     wobs=logits=value=None
                     if use_wce:
-                        wobs=env.wce_observation();weights,logits,value=wce.act(wobs)
+                        wobs=env.wce_observation(block);weights,logits,value=wce.act(wobs)
                     elif args.stage=='parent' or args.method=='baseline':weights=np.eye(11)[block]
                     elif args.method=='random_group':weights=np.eye(11)[streams['selection'].randint(11)]
                     else:weights=streams['selection'].dirichlet(np.ones(11))
@@ -358,9 +373,11 @@ def _run(args,run,p,manifest,mhash,parallel=None):
                         obs=nxt;stage_steps+=1
                         diag.add(ctrl.diagnostics)
                     block_reward=(env.metrics.total-before)/p['demand_seconds']
+                    block_rewards = {'controller': block_controller_reward.summary()} if block_controller_reward.count else {}
                     if wce and wce.training:
                         learner,_=wce.observe(wobs,logits,value,block_reward)
                         demand_reward.add(block_reward,learner)
+                        block_rewards['wce'] = dict(raw=float(block_reward), learner=float(learner), samples=1)
                         diag.add(wce.diagnostics)
                     live_blocks.append(dict(end_seconds=(block+1)*p['demand_seconds'],mean_queue=block_reward))
                     progress('training')
@@ -368,7 +385,7 @@ def _run(args,run,p,manifest,mhash,parallel=None):
                         traffic_hash=digest(vehicles),scheduled=len(vehicles),mean_queue=block_reward,diagnostics=diag.flush(),
                         wall_time=time.time(),learning_steps=ctrl.learning_steps,stage_steps=stage_steps,
                         cumulative_episode=offset+episode+1,learner=learner_counters(),
-                        rewards={'controller':block_controller_reward.summary()} if block_controller_reward.count else {}))
+                        rewards=block_rewards))
                 ctrl.flush(obs,True);ctrl.assert_finite();episode+=1
                 elapsed=time.monotonic()-episode_start;max_episode_seconds=max(max_episode_seconds,elapsed)
                 summary=env.metrics.summary(p['training_seconds'])
